@@ -25,16 +25,18 @@ function plainRoot(dir) {
   return dir;
 }
 function readPlain(file, max = limits.fileBytes) {
-  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW);
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
-    const before = fs.fstatSync(fd);
-    if (!before.isFile() || before.nlink !== 1 || before.size > max) throw Error('Evidence must be a bounded, unlinked regular file');
-    const buffer = Buffer.alloc(before.size + 1);
+    const before = fs.fstatSync(fd, {bigint: true});
+    if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(max)) throw Error('Evidence must be a bounded, unlinked regular file');
+    const buffer = Buffer.alloc(Number(before.size) + 1);
     let length = 0, count;
     while (length < buffer.length && (count = fs.readSync(fd, buffer, length, buffer.length - length, null)) > 0) length += count;
     const result = buffer.subarray(0, length);
-    const after = fs.fstatSync(fd);
-    if (result.length > max || result.length !== before.size || after.mtimeMs !== before.mtimeMs || after.ctimeMs !== before.ctimeMs) throw Error('Evidence changed while reading');
+    const after = fs.fstatSync(fd, {bigint: true});
+    if (BigInt(result.length) !== before.size || after.size !== before.size ||
+      after.nlink !== before.nlink || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs)
+      throw Error('Evidence changed while reading');
     return result;
   } finally { fs.closeSync(fd); }
 }
@@ -44,30 +46,50 @@ function scan(dir, {selected = false} = {}) {
   let entries = 0, total = 0;
   function visit(base, depth) {
     if (depth > limits.depth) throw Error('Evidence depth limit exceeded');
-    for (const entry of fs.readdirSync(path.join(dir, base), {withFileTypes: true}).sort((a, b) => a.name.localeCompare(b.name))) {
-      if (!base && selected && !exportedNames.has(entry.name)) continue;
-      const name = relativeName(base ? base + '/' + entry.name : entry.name);
-      if (++entries > limits.entries) throw Error('Evidence entry limit exceeded');
-      const portable = name.toLowerCase();
-      if (folded.has(portable)) throw Error('Case-colliding evidence paths');
-      folded.add(portable);
-      const file = path.join(dir, name), stat = fs.lstatSync(file);
-      if (stat.isSymbolicLink()) throw Error('Evidence symlink rejected: ' + name);
-      if (stat.isDirectory()) visit(name, depth + 1);
-      else if (stat.isFile()) {
-        if (stat.nlink !== 1 || stat.size > (name === 'manifest.json' ? limits.manifestBytes : limits.fileBytes)) throw Error('Evidence file size or hardlink rejected: ' + name);
-        total += stat.size;
-        if (total > limits.totalBytes || rows.length >= limits.files) throw Error('Evidence inventory limit exceeded');
-        rows.push({path: name, bytes: stat.size});
-      } else throw Error('Special evidence file rejected: ' + name);
-    }
+    const listing = fs.opendirSync(path.join(dir, base));
+    try {
+      let entry;
+      while ((entry = listing.readSync()) !== null) {
+        if (++entries > limits.entries) throw Error('Evidence entry limit exceeded');
+        if (!base && selected && !exportedNames.has(entry.name)) continue;
+        const name = relativeName(base ? base + '/' + entry.name : entry.name);
+        const portable = name.toLowerCase();
+        if (folded.has(portable)) throw Error('Case-colliding evidence paths');
+        folded.add(portable);
+        const file = path.join(dir, name), stat = fs.lstatSync(file);
+        if (stat.isSymbolicLink()) throw Error('Evidence symlink rejected: ' + name);
+        if (stat.isDirectory()) visit(name, depth + 1);
+        else if (stat.isFile()) {
+          if (stat.nlink !== 1 || stat.size > (name === 'manifest.json' ? limits.manifestBytes : limits.fileBytes)) throw Error('Evidence file size or hardlink rejected: ' + name);
+          total += stat.size;
+          if (total > limits.totalBytes || rows.length >= limits.files) throw Error('Evidence inventory limit exceeded');
+          rows.push({path: name, bytes: stat.size});
+        } else throw Error('Special evidence file rejected: ' + name);
+      }
+    } finally { listing.closeSync(); }
   }
   visit('', 0);
   return rows.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
 }
-function json(dir, name) { return JSON.parse(readPlain(path.join(dir, name)).toString('utf8')); }
+function evidenceBytes(directory, name, limit = limits.fileBytes) {
+  if (typeof directory === 'string') return readPlain(path.join(directory, name), limit);
+  const key = directory.prefix + name;
+  if (!Object.hasOwn(directory.hashes, key)) throw Error('Unlisted evidence read: ' + key);
+  const bytes = readPlain(path.join(directory.root, key), limit);
+  if (sha(bytes) !== directory.hashes[key]) throw Error('Evidence changed during verification: ' + key);
+  return bytes;
+}
+function evidenceSubdirectory(directory, name) {
+  if (typeof directory === 'string') return path.join(directory, name);
+  return {...directory, prefix: directory.prefix + name.replace(/\/$/, '') + '/'};
+}
+function json(dir, name) { return JSON.parse(evidenceBytes(dir, name).toString('utf8')); }
 function fileHashes(dir, rows) {
-  return Object.fromEntries(rows.map(row => [row.path, sha(readPlain(path.join(dir, row.path), row.path === 'manifest.json' ? limits.manifestBytes : limits.fileBytes))]));
+  return Object.fromEntries(rows.map(row => {
+    const bytes = readPlain(path.join(dir, row.path), row.bytes);
+    if (bytes.length !== row.bytes) throw Error('Evidence size changed: ' + row.path);
+    return [row.path, sha(bytes)];
+  }));
 }
 function candidateDigest(dir, rows, prefix) {
   const hash = createHash('sha256');
@@ -75,7 +97,7 @@ function candidateDigest(dir, rows, prefix) {
   for (let i = 0; i < selected.length; i++) {
     if (i) hash.update('\n');
     hash.update(selected[i].path.slice(prefix.length + 1) + '\0');
-    hash.update(readPlain(path.join(dir, selected[i].path)).toString('base64'));
+    hash.update(evidenceBytes(dir, selected[i].path).toString('base64'));
   }
   return hash.digest('hex');
 }
@@ -96,14 +118,14 @@ function artifactReference(dir, names, reference, label, fixedPath) {
   requireRecord(object(reference) && Object.keys(reference).sort().join(',') === 'path,sha256' && hex(reference.sha256), label + ' reference invalid');
   relativeName(reference.path);
   requireRecord(reference.path.startsWith('artifacts/') && (!fixedPath || reference.path === fixedPath) && names.has(reference.path), label + ' record missing');
-  const bytes = readPlain(path.join(dir, reference.path));
+  const bytes = evidenceBytes(dir, reference.path);
   requireRecord(sha(bytes) === reference.sha256, label + ' record hash mismatch');
   return {value: JSON.parse(bytes), bytes, path: reference.path};
 }
 function namedArtifact(dir, names, name, label) {
   relativeName(name);
   requireRecord(name.startsWith('artifacts/') && names.has(name), label + ' record missing');
-  const bytes = readPlain(path.join(dir, name));
+  const bytes = evidenceBytes(dir, name);
   return {value: JSON.parse(bytes), bytes, path: name};
 }
 function lensConsistency(dir,names,run,release,verified,{advisory=false}={}){
@@ -116,12 +138,12 @@ function lensConsistency(dir,names,run,release,verified,{advisory=false}={}){
   requireRecord(typeof lens.workcellEvidence==='string'&&(/^artifacts\/workcell-build-[a-zA-Z0-9_-]+$/.test(lens.workcellEvidence)||(advisory&&lens.workcellEvidence==='workcell'))&&object(lens.workcellRecords),'Unsafe or missing Lens Workcell provenance');
   const workcellNames=['preflight.json','definition.json','effective.json','browser-lens-command.json'];
   requireRecord(same(Object.keys(lens.workcellRecords).sort(),[...workcellNames].sort()),'Lens Workcell inventory incomplete');
-  const wc=Object.fromEntries(workcellNames.map(name=>{const p=lens.workcellEvidence+'/'+name;requireRecord(names.has(p)&&hex(lens.workcellRecords[name])&&sha(readPlain(path.join(dir,p)))===lens.workcellRecords[name],'Lens Workcell record hash mismatch');return [name,json(dir,p)];}));
+  const wc=Object.fromEntries(workcellNames.map(name=>{const p=lens.workcellEvidence+'/'+name;requireRecord(names.has(p)&&hex(lens.workcellRecords[name])&&sha(evidenceBytes(dir,p))===lens.workcellRecords[name],'Lens Workcell record hash mismatch');return [name,json(dir,p)];}));
   const preflight=wc['preflight.json'],definition=wc['definition.json'],effective=wc['effective.json'],command=wc['browser-lens-command.json'];
   requireRecord(/^sha256:[a-f0-9]{64}$/.test(lens.imageId)&&preflight.imageId===lens.imageId&&definition.runtime?.image_digest===lens.imageId&&definition.runtime?.require_digest===true&&definition.network?.mode==='none'&&definition.filesystem?.read_only_root===true&&Array.isArray(preflight.securityOptions)&&preflight.securityOptions.some(x=>typeof x==='string'&&x.includes('rootless'))&&preflight.securityOptions.some(x=>typeof x==='string'&&x.includes('seccomp'))&&command.code===(lens.ok?0:1)&&!command.reason&&effective.memory==='1073741824'&&effective.pids==='256'&&effective.cpu==='100000 100000'&&/^CapEff:\s+0000000000000000$/m.test(effective.status)&&/^NoNewPrivs:\s+1$/m.test(effective.status)&&/^Seccomp:\s+2$/m.test(effective.status)&&effective.privateParent?.uid===0&&effective.privateParent?.mode===448&&effective.source?.uid===0&&effective.source?.mode===292,'Lens Workcell observations inconsistent');
   const expected=['lens-execution.json','lens-report.json','lens-console.json','lens-network.json','lens-dom.json','lens-accessibility.json','lens-desktop.png','lens-mobile.png'];
   requireRecord(object(lens.files)&&same(Object.keys(lens.files).sort(),expected.sort()),'Lens evidence inventory missing');
-  for(const name of expected){const file=lens.evidenceDirectory+'/'+name;requireRecord(names.has(file)&&hex(lens.files[name])&&sha(readPlain(path.join(dir,file)))===lens.files[name],'Lens artifact missing or changed');}
+  for(const name of expected){const file=lens.evidenceDirectory+'/'+name;requireRecord(names.has(file)&&hex(lens.files[name])&&sha(evidenceBytes(dir,file))===lens.files[name],'Lens artifact missing or changed');}
   const report=json(dir,lens.evidenceDirectory+'/lens-report.json'),execution=json(dir,lens.evidenceDirectory+'/lens-execution.json');
   requireRecord(report.schema_version==='1'&&report.metadata?.tool==='lens'&&report.metadata.version===lens.version&&report.metadata.allow_external===false&&report.url==='http://127.0.0.1:4381'&&['http://127.0.0.1:4381','http://127.0.0.1:4381/'].includes(report.final_url)&&report.status===(lens.ok?'PASS':'FAIL')&&report.exit_code===(lens.ok?0:1)&&execution.code===(lens.ok?0:1)&&!execution.error&&!execution.signal&&report.fail_threshold==='error'&&same(report.viewports,['desktop','mobile']), 'Native Lens execution did not pass');
   const required=['page_load','evidence_limits','console_errors','network_failures','blank_page','horizontal_overflow','screenshots','accessibility'];
@@ -130,7 +152,7 @@ function lensConsistency(dir,names,run,release,verified,{advisory=false}={}){
   requireRecord((!lens.ok||(counts.error===0&&counts.critical===0))&&Object.entries(counts).every(([severity,count])=>report.summary?.[severity+'_count']===count)&&report.summary?.total_findings===report.findings.length&&report.summary?.checks_run===report.checks.filter(c=>c.status!=='skipped').length&&report.summary?.checks_skipped===report.checks.filter(c=>c.status==='skipped').length&&same(report.checks.flatMap(c=>c.findings),report.findings),'Native Lens findings/check summary inconsistent');
   requireRecord(Array.isArray(report.checks)&&required.every(id=>report.checks.some(c=>c.id===id&&['pass','fail'].includes(c.status)))&&report.accessibility?.enabled===true&&report.accessibility?.engine?.available===true&&report.accessibility.scan_count===2&&same(lens.findings,report.findings),'Native Lens checks incomplete');
 }
-function retainedArtifactBytes(dir,names,name){relativeName(name);requireRecord(name.startsWith('artifacts/')&&names.has(name),'retained artifact bytes missing');return readPlain(path.join(dir,name));}
+function retainedArtifactBytes(dir,names,name){relativeName(name);requireRecord(name.startsWith('artifacts/')&&names.has(name),'retained artifact bytes missing');return evidenceBytes(dir,name);}
 function performanceFootprint(names,run,release,verified){return run.performanceRequired!==undefined||run.performancePolicySha256!==undefined||run.teamPlan?.type==='performance'||run.tasks?.some(t=>t.kind==='performance-contract')||release.performance!==undefined||verified?.performance!==undefined||[...names].some(n=>/^artifacts\/(?:performance(?:[/-]|\.json)|benchmark-contract-)/.test(n));}
 function performanceConsistency(dir,names,rows,run,release,verified){
  requireRecord(run.performanceRequired===true&&run.accountabilityRequired===true&&['kujo.factory.release-gates/v2','kujo.factory.release-gates/v3'].includes(release.gateVersion)&&same(release.performance,verified.performance),'performance gate requirement or release binding downgraded');
@@ -237,7 +259,7 @@ function nativeGateConsistency(dir, names, run, release, verification, review) {
   }
 }
 
-function missionArtifact(dir,names,name){relativeName(name);requireRecord(names.has(name),'mission artifact missing: '+name);const bytes=readPlain(path.join(dir,name));return {value:JSON.parse(bytes),bytes,path:name};}
+function missionArtifact(dir,names,name){relativeName(name);requireRecord(names.has(name),'mission artifact missing: '+name);const bytes=evidenceBytes(dir,name);return {value:JSON.parse(bytes),bytes,path:name};}
 function portableNativePath(reference,kind){
  requireRecord(typeof reference==='string','native path missing');const normalized=reference.replaceAll('\\','/');
  const matches=[...normalized.matchAll(new RegExp('(?:^|/)(artifacts/'+kind+'/receipt-[A-Za-z0-9]+)(?=/|$)','g'))];
@@ -255,7 +277,7 @@ function missionBindings(dir,names,run,final,required,marker){
  requireRecord(missionArtifact(dir,names,'artifacts/mission-evidence-contract.json').value.schema===marker,'mission evidence marker mismatch');
  required=[...required,'artifacts/mission-evidence-contract.json'];
  requireRecord(Object.keys(final.evidenceBindings).length<=limits.files,'mission binding bound');
- for(const [file,digest] of Object.entries(final.evidenceBindings)){relativeName(file);requireRecord((file.startsWith('artifacts/')||file==='input.json')&&hex(digest)&&names.has(file)&&sha(readPlain(path.join(dir,file)))===digest,'mission artifact binding changed: '+file);}
+ for(const [file,digest] of Object.entries(final.evidenceBindings)){relativeName(file);requireRecord((file.startsWith('artifacts/')||file==='input.json')&&hex(digest)&&names.has(file)&&sha(evidenceBytes(dir,file))===digest,'mission artifact binding changed: '+file);}
  for(const file of required)requireRecord(hex(final.evidenceBindings[file]),'required mission binding absent: '+file);
  return true;
 }
@@ -295,7 +317,7 @@ function cliMissionConsistency(dir,names,run,rows){
  if(run.status!=='completed')return scope;
  const final=missionArtifact(dir,names,'reviewed-cli.json').value,input=missionArtifact(dir,names,'input.json').value;
  requireRecord(input.schema==='kujo.factory.cli-mission-input/v1'&&Array.isArray(input.cases)&&input.cases.length>0&&input.cases.length<=50&&run.inputSha256===sha(JSON.stringify(input))&&final.inputSha256===run.inputSha256&&final.profile===input.profile&&run.profile===input.profile&&typeof run.fixture==='boolean'&&final.fixture===run.fixture&&final.softwareReleaseApproval===!run.fixture&&final.humanApproval===false&&final.deploymentAuthorized===false,'CLI frozen input/final identity mismatch');
- const sourceRows=rows.filter(r=>r.path.startsWith('application/')).sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);const source=sha(sourceRows.map(r=>r.path.slice(12)+'\0'+readPlain(path.join(dir,r.path)).toString('base64')).join('\n'));
+ const sourceRows=rows.filter(r=>r.path.startsWith('application/')).sort((a,b)=>a.path<b.path?-1:a.path>b.path?1:0);const source=sha(sourceRows.map(r=>r.path.slice(12)+'\0'+evidenceBytes(dir,r.path).toString('base64')).join('\n'));
  requireRecord(sourceRows.length===1&&source===final.sourceHash,'CLI candidate source mismatch');secretSourceConsistency(dir,names,rows,run,final,source);
  const required=['input.json','artifacts/spec.json','artifacts/verify.json','artifacts/reverify.json','artifacts/accounting-terminal.json'],receipts=[];
  for(const [step,role] of [['review-contract','code-reviewer'],['implement','core-developer'],['review','code-reviewer'],['release','release-verifier']]){
@@ -338,7 +360,7 @@ function sqliteMissionConsistency(dir,names,run,rows){
  const final=missionArtifact(dir,names,'reviewed-migration.json').value,input=missionArtifact(dir,names,'input.json').value;
  requireRecord(input.schema==='kujo.factory.sqlite-mission/v1'&&same(Object.keys(input).sort(),['contract','mission','schema'])&&typeof input.mission==='string'&&input.mission.trim()&&input.mission.length<=12000&&!input.mission.includes('\0')&&run.inputSha256===sha(JSON.stringify(input))&&run.fixture===false,'SQLite frozen mission identity mismatch');
  const contractHash=sqliteContract(input.contract),contract=missionArtifact(dir,names,'artifacts/frozen-migration-contract.json').value,profile=missionArtifact(dir,names,'artifacts/sqlite-runtime-profile.json').value,lock=missionArtifact(dir,names,'artifacts/workcell-source-lock.json').value;
- const sourceFiles=rows.filter(r=>r.path.startsWith('application/'));requireRecord(sourceFiles.length===1&&sourceFiles[0].path==='application/migration.sql','SQLite candidate source inventory invalid');const sourceBytes=readPlain(path.join(dir,'application/migration.sql')),sourceHash=sha(sourceBytes);requireRecord(sourceBytes.length>0&&sourceBytes.length<=32768&&new TextDecoder('utf-8',{fatal:true}).decode(sourceBytes).trim()&&!sourceBytes.includes(0),'SQLite candidate SQL byte contract invalid');
+ const sourceFiles=rows.filter(r=>r.path.startsWith('application/'));requireRecord(sourceFiles.length===1&&sourceFiles[0].path==='application/migration.sql','SQLite candidate source inventory invalid');const sourceBytes=evidenceBytes(dir,'application/migration.sql'),sourceHash=sha(sourceBytes);requireRecord(sourceBytes.length>0&&sourceBytes.length<=32768&&new TextDecoder('utf-8',{fatal:true}).decode(sourceBytes).trim()&&!sourceBytes.includes(0),'SQLite candidate SQL byte contract invalid');
  requireRecord(same(contract,input.contract)&&run.contractSha256===contractHash&&profile.schema==='kujo.factory.sqlite-migration-profile/v1'&&profile.id==='sqlite-sql-v1'&&profile.nodeVersion==='v26.12.1'&&profile.qualification==='qualified-sqlite-fixtures-linux-amd64'&&sha(canonical(profile))===run.runtimeProfileSha256&&hex(run.runnerSha256)&&sha(retainedArtifactBytes(dir,names,'artifacts/sqlite-trusted-runner.mjs'))===run.runnerSha256&&commit(run.workcellCommit)&&lock.commit===run.workcellCommit&&lock.url==='https://github.com/kujolang/workcell.git','SQLite runtime/contract snapshot mismatch');
  requireRecord(final.schema==='kujo.factory.sqlite-candidate/v1'&&final.sourceHash===sourceHash&&final.contractHash===contractHash&&final.inputSha256===run.inputSha256&&final.softwareReleaseApproval===true&&final.humanApproval===false&&final.deploymentAuthorized===false,'SQLite candidate promotion identity mismatch');
  const required=['input.json','artifacts/frozen-migration-contract.json','artifacts/sqlite-runtime-profile.json','artifacts/sqlite-trusted-runner.mjs','artifacts/workcell-source-lock.json','artifacts/spec.json','artifacts/verify.json','artifacts/reverify.json','artifacts/accounting-terminal.json'],receipts=[];
@@ -400,7 +422,7 @@ function webopsMissionConsistency(dir,names,run,rows){
  requireRecord(run.schema==='kujo.factory.webops-review/v1'&&run.kind==='webops-review','WebOps family marker downgrade');const result={family:'webops',checks:['WebOps advisory mission footprint'],scope:'Failed/incomplete advisory evidence preserved; no website or software authority'};if(run.status!=='completed')return result;
  const final=missionArtifact(dir,names,'reviewed-webops.json').value,source=missionArtifact(dir,names,'artifacts/source.json').value;
  requireRecord(final.schema==='kujo.factory.reviewed-webops/v1'&&final.fixture===run.fixture&&final.modelReview===!run.fixture&&final.advisory===true&&final.liveWebsiteActions===false&&final.implementationTestsExecuted===false&&final.humanApproval===false&&final.softwareReleaseApproval===false&&final.deploymentAuthorized===false&&source.schema==='kujo.factory.webops-snapshot/v1'&&run.sourceSha256===sha(JSON.stringify(source))&&final.sourceSha256===run.sourceSha256&&final.sourceHash===source.sourceHash&&hex(source.sourceHash)&&source.sourceScope==='Recorded local Lens sample routes only; no current site or crawl observation'&&Number.isFinite(Date.parse(source.collectedAt))&&Array.isArray(source.files)&&source.files.length>0&&source.files.length<=32,'WebOps source/scope identity inconsistent');
- const prefix='artifacts/source-evidence/',relative=new Set(),base=path.join(dir,prefix);let total=0;for(const f of source.files){relativeName(f.path);const record=retainedArtifactBytes(dir,names,prefix+f.path);total+=record.length;requireRecord(!relative.has(f.path)&&record.length===f.bytes&&sha(record)===f.sha256&&record.toString('base64')===f.content,'WebOps retained source bytes changed');relative.add(f.path);}requireRecord(total<=16000000&&same([...relative].sort(),[...names].filter(n=>n.startsWith(prefix)).map(n=>n.slice(prefix.length)).sort()),'WebOps native evidence inventory inconsistent');
+ const prefix='artifacts/source-evidence/',relative=new Set(),base=evidenceSubdirectory(dir,prefix);let total=0;for(const f of source.files){relativeName(f.path);const record=retainedArtifactBytes(dir,names,prefix+f.path);total+=record.length;requireRecord(!relative.has(f.path)&&record.length===f.bytes&&sha(record)===f.sha256&&record.toString('base64')===f.content,'WebOps retained source bytes changed');relative.add(f.path);}requireRecord(total<=16000000&&same([...relative].sort(),[...names].filter(n=>n.startsWith(prefix)).map(n=>n.slice(prefix.length)).sort()),'WebOps native evidence inventory inconsistent');
  requireRecord(source.lens?.sourceCommit==='91049646d70c11bf0c6071f39cf7dfac6b1ba70b'&&source.lens.version==='1.1.1'&&same(json(base,'artifacts/lens.json'),source.lens),'WebOps Lens source identity invalid');lensConsistency(base,relative,{}, {lens:source.lens,hash:source.sourceHash},{lens:source.lens},{advisory:true});requireRecord(json(base,source.lens.workcellEvidence+'/cleanup.json').ok===true,'WebOps Workcell cleanup failed');
  const required=['artifacts/source.json','artifacts/frozen-report.json','artifacts/accounting-terminal.json',...source.files.map(f=>prefix+f.path)],receipts=[];const specialist=missionArtifact(dir,names,'artifacts/site-qa-proposal.json').value;
  for(const [step,role,outputs]of [['site-qa','webops.site-qa-operator',['versioned_evidence_references_time_stamped_findings_with_stable_identities_and_confidence_availability_labels','separate_findings_recommendations_recorded_actions_and_measured_outcomes_never_collapse_those_states','a_quiet_human_summary_of_what_changed_improved_regressed_persists_resolved_or_could_not_be_checked']],['review','chain.code-reviewer',['findings_first_ordered_by_severity','file_line_references_where_possible','missing_tests_and_contract_risks','brief_summary_and_open_questions']]]){const r=checkMissionRole(dir,names,run,step,role),p=r.proposal.value,b=missionArtifact(dir,names,'artifacts/'+step+'-binding.json').value,w=missionArtifact(dir,names,'artifacts/'+step+'-work-order.json').value;requireRecord((step==='site-qa'?['pass','proposed'].includes(p.verdict):p.verdict==='pass')&&p.files.length===0&&object(p.deliverables)&&same(Object.keys(p.deliverables).sort(),outputs.sort())&&Object.values(p.deliverables).every(v=>typeof v==='string')&&b.sourceSha256===run.sourceSha256&&b.proposalSha256===sha(JSON.stringify(p))&&b.receiptSha256===sha(JSON.stringify(r.receipt.value))&&(step==='site-qa'?b.specialistSha256===null:b.specialistSha256===sha(JSON.stringify(specialist)))&&w.role===role&&w.sourceSha256===run.sourceSha256&&w.permission==='OBSERVE'&&same(w.tools,[])&&same(w.allowedEffects,[])&&hex(w.canonicalContractSha256)&&w.canonicalContractSha256===r.receipt.value.canonicalContractSha256&&(run.fixture||validRecordedCredentialScan(r.receipt.value.secretScan)),'WebOps role/effect/source review disagreement');receipts.push(r.receipt.value);required.push(...['receipt','proposal','binding','work-order'].map(k=>'artifacts/'+step+'-'+k+'.json'));}
@@ -426,7 +448,7 @@ export function reactRuntimeConsistency(dir,names,base,run,input,profile,source,
  for(const [i,test]of input.pack.api.entries()){if(test.restart)continue;requireRecord(test.method==='GET'&&test.body===undefined&&test.save===undefined,'React API outside static wrapper scope');const observed=get('api-'+i+'.json');requireRecord(observed.status===test.status&&typeof observed.body==='string','React wrapper API observation mismatch');if(test.expect!==undefined){const value=JSON.parse(Buffer.from(observed.body,'base64').toString());requireRecord(Object.entries(test.expect).every(([k,v])=>same(value[k],v)),'React wrapper API expected value mismatch');}}
  requireRecord(object(gate.workcellRecords)&&same(Object.keys(gate.workcellRecords).sort(),['cleanup.json','definition.json','effective.json','preflight.json']),'React Workcell inventory incomplete');const wc={};for(const key of['preflight','definition','effective','cleanup']){requireRecord(sha(bytes('workcell/'+key+'.json'))===gate.workcellRecords[key+'.json'],'React Workcell record changed');wc[key]=get('workcell/'+key+'.json');}
  requireRecord(wc.preflight.imageId===gate.imageId&&Array.isArray(wc.preflight.securityOptions)&&wc.preflight.securityOptions.some(v=>typeof v==='string'&&v.includes('rootless'))&&wc.preflight.securityOptions.some(v=>typeof v==='string'&&v.includes('seccomp'))&&wc.definition.runtime?.image_digest===gate.imageId&&wc.definition.runtime.require_digest===true&&wc.definition.workspace?.run_as==='rootless'&&wc.definition.network?.mode==='none'&&wc.definition.filesystem?.read_only_root===true&&same(wc.definition.environment,{allow:[],set:{}})&&same(wc.definition.secrets,[])&&/^NoNewPrivs:\s+1$/m.test(wc.effective.status)&&/^Seccomp:\s+2$/m.test(wc.effective.status)&&/^CapEff:\s+0000000000000000$/m.test(wc.effective.status)&&wc.effective.privateParent?.uid===0&&wc.effective.privateParent?.mode===448&&wc.effective.source?.uid===0&&wc.effective.source?.mode===292&&wc.effective.memory==='1073741824'&&wc.effective.pids==='256'&&wc.effective.cpu==='100000 100000'&&wc.cleanup.ok===true,'React Workcell isolation or cleanup inconsistent');
- requireRecord(gate.lens?.ok===true&&same(get('lens.json'),gate.lens),'React Lens gate missing');const localNames=new Set([...names].filter(n=>n.startsWith(base+'/')).map(n=>n.slice(base.length+1)));lensConsistency(path.join(dir,base),localNames,{lensRequired:true},{hash:gate.outputHash,lens:gate.lens},{lens:gate.lens},{advisory:true});return gate;
+ requireRecord(gate.lens?.ok===true&&same(get('lens.json'),gate.lens),'React Lens gate missing');const localNames=new Set([...names].filter(n=>n.startsWith(base+'/')).map(n=>n.slice(base.length+1)));lensConsistency(evidenceSubdirectory(dir,base),localNames,{lensRequired:true},{hash:gate.outputHash,lens:gate.lens},{lens:gate.lens},{advisory:true});return gate;
 }
 function reactCacheConsistency(dir,names,run,profile){
  const base='artifacts/cache/',get=n=>missionArtifact(dir,names,base+n),record=get('manifest.json'),audit=get('audit.json'),pinned=Object.entries(profile.lock?.packages??{}).filter(([n])=>n),files={},tarballs=[];
@@ -496,7 +518,7 @@ function secretSourceConsistency(dir,names,rows,run,final,sourceHash,single=fals
  requireRecord(same(final.secretScan,expectedBinding)&&gate.schema==='kujo.factory.secret-source-gate/v1'&&gate.required===true&&gate.candidateSourceHash===sourceHash&&gate.approvalGranted===false&&gate.deploymentAuthorized===false,'secret source gate binding mismatch');
  const files=rows.filter(r=>single?r.path==='artifacts/candidate.mjs':r.path.startsWith(sourcePrefix+'/')).map(r=>({path:single?'candidate.mjs':r.path.slice(sourcePrefix.length+1),file:r.path}));
  files.sort((a,b)=>{const x=a.path.split('/'),y=b.path.split('/');for(let i=0;i<Math.min(x.length,y.length);i++){if(x[i]!==y[i])return x[i]<y[i]?-1:1;}return x.length-y.length;});
- const inventory=[],segments=[];let total=0;requireRecord(files.length>0&&files.length<=1000,'secret source inventory bounds');for(const row of files){const bytes=readPlain(path.join(dir,row.file),16777216);total+=bytes.length;inventory.push({pathSha256:sha(row.path),bytes:bytes.length,sha256:sha(bytes)});segments.push(row.path+'\n'+bytes.toString('latin1')+(single?'':'\n'));}
+ const inventory=[],segments=[];let total=0;requireRecord(files.length>0&&files.length<=1000,'secret source inventory bounds');for(const row of files){const bytes=evidenceBytes(dir,row.file,16777216);total+=bytes.length;inventory.push({pathSha256:sha(row.path),bytes:bytes.length,sha256:sha(bytes)});segments.push(row.path+'\n'+bytes.toString('latin1')+(single?'':'\n'));}
  requireRecord(total<=16777216&&scan?.schema==='kujo.factory.secret-artifact-scan/v1'&&scan.ok===true&&scan.policy==='native-redact-api-keys-and-selected-credentials-v1'&&scan.sourceKind===(single?'file':'directory')&&scan.sourceUnchanged===true&&scan.matchedValuesRetained===false&&same(scan.files,inventory)&&scan.inventorySha256===sha(JSON.stringify(inventory))&&Array.isArray(scan.scans),'secret source byte inventory inconsistent');
  const text=segments.join('\n'),chunks=[];for(let offset=0;offset<text.length||offset===0;offset+=258048)chunks.push(text.slice(offset,offset+262144));requireRecord(scan.scans.length===chunks.length,'secret source chunk inventory inconsistent');
  for(const [index,chunk]of chunks.entries()){const r=scan.scans[index];requireRecord(validRecordedCredentialScan(r)&&r.inputSha256===sha(chunk)&&r.inputBytes===Buffer.byteLength(chunk),'secret source native selected-category receipt inconsistent');}
@@ -541,7 +563,7 @@ function providerBudgetConsistency(dir,names,run){
   }else requireRecord(run.status!=='completed'&&r.status!=='completed'&&(c===undefined||c.status==='uncertain'&&c.reservationConsumed===true),'provider budget receipt reconciliation missing');
  }
  if(run.status==='completed')requireRecord(!state.violations.length&&state.reservations.every(r=>r.status!=='reserved'&&seen.has(r.id)),'provider budget completed mission has unresolved calls');
- const binding={schema:'kujo.factory.mission-provider-budget-result/v1',policySha256:marker.policySha256,reservations:state.reservations.length,stateSha256:sha(readPlain(path.join(dir,paths.state))),cost:null,moneyGuaranteed:false};
+ const binding={schema:'kujo.factory.mission-provider-budget-result/v1',policySha256:marker.policySha256,reservations:state.reservations.length,stateSha256:sha(evidenceBytes(dir,paths.state)),cost:null,moneyGuaranteed:false};
  for(const final of finals){if(run.status==='completed'||final.value.providerBudget!==undefined)requireRecord(same(final.value.providerBudget,binding),'provider budget final artifact binding mismatch');}
  return {reservations:state.reservations.length,unpairedReservations:state.reservations.filter(r=>!seen.has(r.id)).length,scope:'Recorded budget and usage consistency; no authenticated execution or monetary ceiling proof'};
 }
@@ -593,8 +615,7 @@ export function verifyRunReleaseRecords(directory) {
   return {ok: true, runId: run.id, ...consistency(dir, {runId: run.id}, rows), deploymentAuthorized: false, executionProof: 'not-established-by-this-verifier'};
 }
 
-/** Offline verification does not authorize execution, release, merge or deployment. */
-export function verifyEvidence(directory, {publicKey, signature} = {}) {
+function checkEvidence(directory, {publicKey, signature} = {}) {
   const dir = plainRoot(directory), rows = scan(dir);
   const manifestBytes = readPlain(path.join(dir, 'manifest.json'), limits.manifestBytes);
   const manifest = JSON.parse(manifestBytes.toString('utf8'));
@@ -616,8 +637,8 @@ export function verifyEvidence(directory, {publicKey, signature} = {}) {
     if (key.asymmetricKeyType !== 'ed25519' || !Buffer.isBuffer(signature) || signature.length !== 64 || !verify(null, Buffer.concat([signatureDomain, manifestBytes]), key, signature)) throw Error('Evidence signature verification failed');
     authentication = {status: 'verified-with-caller-trusted-key', trustedKeyFingerprint: sha(key.export({type: 'spki', format: 'der'}))};
   }
-  const claims = consistency(dir, manifest, rows);
-  return {
+  const claims = consistency({root: dir, prefix: '', hashes: observed}, manifest, rows);
+  const verification = {
     schema: 'kujo.factory.evidence-verification/v1', ok: true, runId: manifest.runId,
     bundleId, manifestSha256: sha(manifestBytes), files: expected.length,
     integrity: 'verified', authentication, claims,
@@ -625,9 +646,20 @@ export function verifyEvidence(directory, {publicKey, signature} = {}) {
     deploymentAuthorized: false,
     note: 'Hashes establish byte identity. A signature authenticates a manifest attestation with the supplied trust key; neither proves tests ran or grants authority.',
   };
+  return {verification, manifestBytes, hashes: observed};
 }
+
+/** Offline verification does not authorize execution, release, merge or deployment. */
+export function verifyEvidence(directory, options) {
+  return checkEvidence(directory, options).verification;
+}
+
 function gitProvenance(sourceRoot) {
-  const git = args => execFileSync('git', ['-C', sourceRoot, '-c', 'core.fsmonitor=false', ...args], {encoding: 'utf8', timeout: 3000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe']}).trim();
+  const git = args => execFileSync('git', ['-C', sourceRoot, '-c', 'core.fsmonitor=false', ...args], {
+    encoding: 'utf8', timeout: 3000, maxBuffer: 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'],
+    env: {PATH: process.env.PATH, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_NO_REPLACE_OBJECTS: '1', GIT_OPTIONAL_LOCKS: '0'},
+  }).trim();
   try {
     if(fs.realpathSync(git(['rev-parse','--show-toplevel']))!==fs.realpathSync(sourceRoot))throw Error('Source directory is not a repository root');
     return {commit: git(['rev-parse', 'HEAD']), tree: git(['rev-parse', 'HEAD^{tree}']), dirty: Boolean(git(['status', '--porcelain', '--ignore-submodules=all'])), timing: 'export-time; not an execution-time attestation'};
@@ -635,7 +667,7 @@ function gitProvenance(sourceRoot) {
 }
 function destination(dir, source) {
   const dest = path.resolve(dir), parent = path.dirname(dest);
-  if (fs.existsSync(dest) || fs.lstatSync(parent).isSymbolicLink() || !fs.statSync(parent).isDirectory()) throw Error('Destination must be new, with an existing plain parent directory');
+  if (fs.lstatSync(dest, {throwIfNoEntry: false}) || fs.lstatSync(parent).isSymbolicLink() || !fs.statSync(parent).isDirectory()) throw Error('Destination must be new, with an existing plain parent directory');
   const sourceReal = fs.realpathSync(source), targetReal = path.join(fs.realpathSync(parent), path.basename(dest));
   if (targetReal === sourceReal || targetReal.startsWith(sourceReal + path.sep)) throw Error('Destination must be outside source evidence');
   return dest;
@@ -644,20 +676,24 @@ function copyRows(source, target, rows) {
   for (const row of rows) {
     const dest = path.join(target, row.path);
     fs.mkdirSync(path.dirname(dest), {recursive: true, mode: 0o700});
-    fs.writeFileSync(dest, readPlain(path.join(source, row.path), row.path === 'manifest.json' ? limits.manifestBytes : limits.fileBytes), {flag: 'wx', mode: 0o600});
+    const bytes = readPlain(path.join(source, row.path), row.bytes);
+    if (bytes.length !== row.bytes) throw Error('Evidence size changed: ' + row.path);
+    fs.writeFileSync(dest, bytes, {flag: 'wx', mode: 0o600});
   }
 }
 /** Exports terminal failures as well as successful runs; preserves all selected failed receipts. */
 export function exportEvidence(directory, target, {sourceRoot = path.resolve(import.meta.dirname, '..')} = {}) {
   const source = plainRoot(directory), dest = destination(target, source), rows = scan(source, {selected: true});
-  const run = json(source, 'run.json');
-  if (!['completed', 'failed', 'cancelled', 'interrupted'].includes(run.status)) throw Error('Export requires terminal run state; stop/reconcile active missions first');
+  const terminal = new Set(['completed', 'failed', 'cancelled', 'interrupted']);
+  if (!terminal.has(json(source, 'run.json').status)) throw Error('Export requires terminal run state; stop/reconcile active missions first');
   const before = fileHashes(source, rows);
   const stage = fs.mkdtempSync(path.join(path.dirname(dest), '.factory-evidence-'));
   try {
     copyRows(source, stage, rows);
     const copied = fileHashes(stage, scan(stage));
     if (JSON.stringify(copied) !== JSON.stringify(before) || JSON.stringify(fileHashes(source, scan(source, {selected: true}))) !== JSON.stringify(before)) throw Error('Source changed during evidence export');
+    const run = json(stage, 'run.json');
+    if (!terminal.has(run.status)) throw Error('Source changed during evidence export');
     const manifest = {
       schema: 'kujo.factory.export/v2', runId: run.id, bundleId: inventoryId(copied), hashes: copied,
       exportedAt: new Date().toISOString(), exporterSource: gitProvenance(sourceRoot),
@@ -670,7 +706,7 @@ export function exportEvidence(directory, target, {sourceRoot = path.resolve(imp
     };
     fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', {flag: 'wx', mode: 0o600});
     const result = verifyEvidence(stage);
-    if (fs.existsSync(dest)) throw Error('Destination appeared during export');
+    if (fs.lstatSync(dest, {throwIfNoEntry: false})) throw Error('Destination appeared during export');
     fs.renameSync(stage, dest);
     return {...result, destination: dest};
   } finally { fs.rmSync(stage, {recursive: true, force: true}); }
@@ -683,23 +719,25 @@ export function importEvidence(directory, target, options = {}) {
     copyRows(source, stage, scan(source));
     const copied = verifyEvidence(stage, options);
     if (copied.manifestSha256 !== checked.manifestSha256 || verifyEvidence(source, options).manifestSha256 !== checked.manifestSha256) throw Error('Source changed during import');
-    if (fs.existsSync(dest)) throw Error('Destination appeared during import');
+    if (fs.lstatSync(dest, {throwIfNoEntry: false})) throw Error('Destination appeared during import');
     fs.renameSync(stage, dest);
     return {...copied, destination: dest, missionResumed: false};
   } finally { fs.rmSync(stage, {recursive: true, force: true}); }
 }
 export function compareEvidence(left, right) {
-  const a = verifyEvidence(left), b = verifyEvidence(right), ah = json(left, 'manifest.json').hashes, bh = json(right, 'manifest.json').hashes;
-  return {schema: 'kujo.factory.evidence-comparison/v1', left: a.bundleId, right: b.bundleId,
-    added: Object.keys(bh).filter(name => !(name in ah)).sort(), removed: Object.keys(ah).filter(name => !(name in bh)).sort(),
-    changed: Object.keys(ah).filter(name => name in bh && ah[name] !== bh[name]).sort(),
+  const a = checkEvidence(left), b = checkEvidence(right);
+  const ah = a.hashes, bh = b.hashes;
+  return {schema: 'kujo.factory.evidence-comparison/v1', left: a.verification.bundleId, right: b.verification.bundleId,
+    added: Object.keys(bh).filter(name => !Object.hasOwn(ah, name)).sort(),
+    removed: Object.keys(ah).filter(name => !Object.hasOwn(bh, name)).sort(),
+    changed: Object.keys(ah).filter(name => Object.hasOwn(bh, name) && ah[name] !== bh[name]).sort(),
     note: 'Artifact identity comparison only; no quality ranking or authority transfer.'};
 }
 export function signEvidence(directory, privateKey) {
-  verifyEvidence(directory);
+  const {manifestBytes} = checkEvidence(directory);
   const key = createPrivateKey(privateKey);
   if (key.asymmetricKeyType !== 'ed25519') throw Error('Evidence signing requires Ed25519');
-  return sign(null, Buffer.concat([signatureDomain, readPlain(path.join(directory, 'manifest.json'), limits.manifestBytes)]), key);
+  return sign(null, Buffer.concat([signatureDomain, manifestBytes]), key);
 }
 
 export function evidenceCommand(args) {

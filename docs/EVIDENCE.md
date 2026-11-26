@@ -21,7 +21,7 @@ Review an export before sharing it. The selected evidence can include mission te
 
 ## Format and identities
 
-New bundles use `kujo.factory.export/v2` in `manifest.json`. The verifier also reads existing `kujo.factory.export/v1` bundles with the same path and integrity checks.
+New bundles use `kujo.factory.export/v2` in `manifest.json`. The verifier also reads existing `kujo.factory.export/v1` bundles with the same path and integrity checks. Signing uses the exact manifest bytes that passed verification. Comparisons use the verified artifact inventory, and the verifier checks each artifact read used to interpret a recorded claim against its verified hash.
 
 | Field | Meaning |
 | --- | --- |
