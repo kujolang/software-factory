@@ -2,6 +2,12 @@
 
 The operations adapter uses the pinned Dispatch `18b5c737a73904ae942f0bd1c3baa1f77c2bfb40` native `recover inspect` and `recover plan` commands. It does not implement a second scheduler, repair journal history, infer execution completion or automatically resume factory workers.
 
+The controller event journal keeps its existing JSONL format and ordered identifiers.
+Append checks the last complete event under the existing lock. Limits are 10,000
+events, 8,000,000 bytes per journal, and 1,000,000 bytes per event. An incomplete
+final record prevents further appends and leaves the retained evidence available
+for inspection.
+
 Before native execution, `bindMissionRecovery(runDirectory)` freezes the immutable mission projection, workflow bytes, frozen pack bytes, exact controller-file inventory, pinned Dispatch revision, repository-source binding and initial application hashes in `artifacts/recovery-binding.json`. The projection includes mission, roles/tasks, provider routing and execution provider, pack identity, team and repository source settings, and required accountability/Lens markers. Status and lifecycle timestamps are excluded so legitimate terminal updates do not invalidate the binding.
 
 `factory operations inspect RUN` reports binding drift, current native step statuses and Dispatch's retained-host assessment. `factory operations plan RUN` also asks native Dispatch for permitted journal/checkpoint repair recommendations. Native source is checked against its pin before invocation. Snapshot paths, file inventories, runtime duration and captured output are bounded; source symlinks and state path mismatches fail closed. Filesystem-preservation handles outside the native run directory require separate owner inspection; this adapter will not probe arbitrary retained host paths. Concurrent checkpoint changes are explicitly reported. Retained `running` state or a leftover lock file does not establish whether a process is alive or dead; liveness is not inferred.
