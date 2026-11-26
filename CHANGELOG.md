@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Validate complete proposal bundles before writing and replace each accepted file atomically.
+- Preserve release source hashes while reading files in bounded chunks. Bound controller journals and provider source snapshots.
+- Sign verified manifest bytes and bind interpretation of retained evidence to its verified hashes.
+- Validate Hermes budget context before scanning or transport, and count subprocess output as raw bytes.
+- Isolate setup Git commands and disable credential persistence and install scripts in verification CI.
+
 
 ## 0.2.0 — Reviewable missions and portable release evidence
 

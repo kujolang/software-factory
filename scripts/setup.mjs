@@ -5,9 +5,21 @@ import {root,dependency,kujoBinary} from '../factory/settings.mjs';
 const allowed=new Set(['--build-image']);
 for(const arg of process.argv.slice(2))if(!allowed.has(arg))throw Error('Usage: npm run setup -- [--build-image]');
 if(!['linux','darwin'].includes(process.platform))throw Error('Use Linux or macOS; on Windows use WSL2, see docs/INSTALL.md');
-const run=(bin,args,cwd=root)=>{const r=spawnSync(bin,args,{cwd,encoding:'utf8',timeout:300000,maxBuffer:8*1024*1024});if(r.error||r.status!==0)throw Error(`${path.basename(bin)} ${args[0]} failed: ${r.error?.message||r.stderr}`);return r.stdout.trim();};
+const run=(bin,args,cwd=root,options={})=>{
+ const r=spawnSync(bin,args,{cwd,encoding:'utf8',timeout:300000,maxBuffer:8*1024*1024,...options});
+ if(r.error||r.status!==0)throw Error(`${path.basename(bin)} ${args[0]} failed: ${r.error?.message||r.stderr}`);
+ return r.stdout.trim();
+};
+const git = (args,cwd) => run('/usr/bin/git', ['-c','core.hooksPath=/dev/null','-c','core.fsmonitor=false','-c','credential.helper=',...args],cwd,{
+ env:{PATH:'/usr/bin:/bin',GIT_CONFIG_NOSYSTEM:'1',GIT_CONFIG_GLOBAL:'/dev/null',GIT_NO_REPLACE_OBJECTS:'1',GIT_TERMINAL_PROMPT:'0'},
+});
+function ensureDirectory(directory){
+ try{fs.mkdirSync(directory,{mode:0o700});}catch(error){if(error.code!=='EEXIST')throw error;}
+ if(!fs.lstatSync(directory).isDirectory())throw Error('Dependency root must be a plain directory');
+}
 const lock=JSON.parse(fs.readFileSync(path.join(root,'sources.lock.json'),'utf8'));
-fs.mkdirSync(dependency(''),{recursive:true});
+ensureDirectory(path.join(root,'.runtime'));
+ensureDirectory(dependency(''));
 const guard=path.join(root,'.runtime/setup.lock');
 fs.mkdirSync(guard); // A second installer must not modify a checkout in use.
 try{
@@ -16,14 +28,14 @@ try{
   const dest=dependency(name);
   if(fs.existsSync(dest)){
    if(fs.lstatSync(dest).isSymbolicLink())throw Error('Dependency symlink rejected: '+name);
-   if(run('git',['rev-parse','HEAD'],dest)!==source.commit||run('git',['status','--porcelain'],dest))throw Error(`${name} differs from sources.lock.json. Preserve changes, move its directory aside, then rerun setup.`);
+   if(git(['rev-parse','HEAD'],dest)!==source.commit||git(['status','--porcelain'],dest))throw Error(`${name} differs from sources.lock.json. Preserve changes, move its directory aside, then rerun setup.`);
   }else{
    const staging=fs.mkdtempSync(path.join(dependency(''),'.install-'));
    try{
-    run('git',['init','-q',staging]);run('git',['remote','add','origin',source.url],staging);
-    run('git',['-c','credential.helper=','fetch','--depth=1','origin',source.commit],staging);
-    run('git',['checkout','--detach','FETCH_HEAD'],staging);
-    if(run('git',['rev-parse','HEAD'],staging)!==source.commit)throw Error('Dependency revision mismatch');
+    git(['init','-q',staging]);git(['remote','add','origin',source.url],staging);
+    git(['fetch','--depth=1','origin',source.commit],staging);
+    git(['checkout','--detach','FETCH_HEAD'],staging);
+    if(git(['rev-parse','HEAD'],staging)!==source.commit)throw Error('Dependency revision mismatch');
     fs.renameSync(staging,dest);
    }finally{if(fs.existsSync(staging))fs.rmSync(staging,{recursive:true});}
   }
