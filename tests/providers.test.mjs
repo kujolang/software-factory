@@ -130,5 +130,6 @@ test('Hermes blocks another model, missing budget and excessive token cap before
   const hermes={...base,provider:'hermes',model:'tencent/hy4-flash:free'};
   await assert.rejects(executeProposal({...hermes,model:'tencent/hy4-flash'}),{code:'hermes_free_model_required'});
   await assert.rejects(executeProposal(hermes),{code:'budget_context_required'});
-  await assert.rejects(executeProposal({...hermes,budgetContext:{},maxOutputTokens:2049}),{code:'invalid_token_limit'});
+  await assert.rejects(executeProposal({...hermes,budgetContext:{},maxOutputTokens:4097}),{code:'invalid_token_limit'});
+  await assert.rejects(executeProposal({...hermes,budgetContext:{},maxOutputTokens:2049}),{code:'budget_context_invalid'});
 });

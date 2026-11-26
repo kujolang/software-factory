@@ -69,21 +69,28 @@ async function runProcess(binary,args,{cwd,env,input,timeoutMs,maxBytes,signal})
   const child=spawn(binary,args,{cwd,env,detached:true,stdio:['pipe','pipe','pipe']});
   trackOwnedChild(child);
   active.add(child);
-  let bytes=0, out='', reason=null;
+  let bytes=0, reason=null;
+  const output=[];
   const stop=why=>{reason ||= why;kill(child);};
   const abort=()=>stop('cancelled');
   signal?.addEventListener('abort',abort,{once:true});
   const timer=setTimeout(()=>stop('timeout'),timeoutMs);
-  child.stdout.setEncoding('utf8');
-  child.stdout.on('data',chunk=>{bytes+=Buffer.byteLength(chunk);if(bytes>maxBytes)stop('output_limit');else out+=chunk;});
-  child.stderr.on('data',chunk=>{bytes+=chunk.length;if(bytes>maxBytes)stop('output_limit');});
+  const count = chunk => {
+    if (reason) return false;
+    bytes += chunk.length;
+    if (bytes <= maxBytes) return true;
+    stop('output_limit');
+    return false;
+  };
+  child.stdout.on('data', chunk => { if (count(chunk)) output.push(chunk); });
+  child.stderr.on('data', count);
   child.stdin.on('error',()=>{});
   child.stdin.end(input);
   try {
     const code=await new Promise((resolve,reject)=>{child.once('error',()=>reject(failure('process_unavailable')));child.once('close',resolve);});
     if(reason) throw failure(reason);
     if(code!==0) throw failure('provider_process_failed');
-    return out;
+    return Buffer.concat(output).toString('utf8');
   } finally {clearTimeout(timer);signal?.removeEventListener('abort',abort);active.delete(child);}
 }
 
@@ -114,6 +121,11 @@ export async function executeProposal(options = {}) {
       if(!options.budgetContext)throw failure('budget_context_required');
       maxOutputTokens??=1536;
       if(maxOutputTokens>4096)throw failure('invalid_token_limit');
+      const {directory,missionId,role}=options.budgetContext;
+      if(typeof directory!=='string'||!path.isAbsolute(directory)||
+        typeof missionId!=='string'||!/^[A-Za-z0-9][A-Za-z0-9_-]{0,159}$/.test(missionId)||
+        typeof role!=='string'||!/^[a-z][a-z0-9.-]{0,99}$/.test(role))
+        throw failure('budget_context_invalid');
     }
     if(signal?.aborted)throw failure('cancelled');
     if(provider!=='mock')receipt.secretScan=requireCredentialSafeInput(prompt,schema);
