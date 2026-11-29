@@ -99,6 +99,22 @@ test('inventory and file bounds reject sparse oversized input without allocating
   assert.equal(fs.existsSync(bundle), false);
 });
 
+test('inventory hashes empty and multi-chunk binary files exactly', t => {
+  const {run, bundle} = fixture(t);
+  const relative = 'artifacts/proof.bin';
+  const bytes = Buffer.alloc(2 * 256 * 1024 + 7, 0xef);
+  fs.writeFileSync(path.join(run, relative), bytes);
+  fs.writeFileSync(path.join(run, 'artifacts/empty'), '');
+  const result = exportEvidence(run, bundle);
+  const manifest = JSON.parse(fs.readFileSync(path.join(bundle, 'manifest.json')));
+  assert.equal(manifest.hashes[relative], createHash('sha256').update(bytes).digest('hex'));
+  assert.equal(manifest.hashes['artifacts/empty'], createHash('sha256').digest('hex'));
+  assert.equal(verifyEvidence(bundle).bundleId, result.bundleId);
+  bytes[bytes.length - 1] ^= 1;
+  fs.writeFileSync(path.join(bundle, relative), bytes);
+  assert.throws(() => verifyEvidence(bundle), /Evidence hash mismatch: artifacts\/proof.bin/);
+});
+
 test('export refuses live runs, source-contained destinations and replacement', t => {
   const {run, bundle} = fixture(t);
   assert.throws(() => exportEvidence(run, path.join(run, 'nested')), /outside source/);

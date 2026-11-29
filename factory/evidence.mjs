@@ -24,21 +24,27 @@ function plainRoot(dir) {
   if (!stat.isDirectory() || stat.isSymbolicLink()) throw Error('Evidence root must be a plain directory');
   return dir;
 }
-function readPlain(file, max = limits.fileBytes) {
+function withPlainFile(file, max, read) {
   const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
   try {
     const before = fs.fstatSync(fd, {bigint: true});
     if (!before.isFile() || before.nlink !== 1n || before.size > BigInt(max)) throw Error('Evidence must be a bounded, unlinked regular file');
-    const buffer = Buffer.alloc(Number(before.size) + 1);
-    let length = 0, count;
-    while (length < buffer.length && (count = fs.readSync(fd, buffer, length, buffer.length - length, null)) > 0) length += count;
-    const result = buffer.subarray(0, length);
+    const result = read(fd, Number(before.size));
     const after = fs.fstatSync(fd, {bigint: true});
-    if (BigInt(result.length) !== before.size || after.size !== before.size ||
+    if (after.size !== before.size ||
       after.nlink !== before.nlink || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs)
       throw Error('Evidence changed while reading');
     return result;
   } finally { fs.closeSync(fd); }
+}
+function readPlain(file, max = limits.fileBytes) {
+  return withPlainFile(file, max, (fd, size) => {
+    const buffer = Buffer.alloc(size + 1);
+    let length = 0, count;
+    while (length < buffer.length && (count = fs.readSync(fd, buffer, length, buffer.length - length, null)) > 0) length += count;
+    if (length !== size) throw Error('Evidence changed while reading');
+    return buffer.subarray(0, length);
+  });
 }
 function scan(dir, {selected = false} = {}) {
   dir = plainRoot(dir);
@@ -85,10 +91,22 @@ function evidenceSubdirectory(directory, name) {
 }
 function json(dir, name) { return JSON.parse(evidenceBytes(dir, name).toString('utf8')); }
 function fileHashes(dir, rows) {
+  const buffer = Buffer.alloc(256 * 1024);
   return Object.fromEntries(rows.map(row => {
-    const bytes = readPlain(path.join(dir, row.path), row.bytes);
-    if (bytes.length !== row.bytes) throw Error('Evidence size changed: ' + row.path);
-    return [row.path, sha(bytes)];
+    const checksum = withPlainFile(path.join(dir, row.path), row.bytes, (fd, size) => {
+      if (size !== row.bytes) throw Error('Evidence size changed: ' + row.path);
+      const hash = createHash('sha256');
+      let remaining = size;
+      while (remaining > 0) {
+        const count = fs.readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
+        if (!count) throw Error('Evidence changed while reading');
+        hash.update(buffer.subarray(0, count));
+        remaining -= count;
+      }
+      if (fs.readSync(fd, buffer, 0, 1, null)) throw Error('Evidence changed while reading');
+      return hash.digest('hex');
+    });
+    return [row.path, checksum];
   }));
 }
 function candidateDigest(dir, rows, prefix) {
