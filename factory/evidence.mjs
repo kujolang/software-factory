@@ -712,14 +712,17 @@ function destination(dir, source) {
   if (targetReal === sourceReal || targetReal.startsWith(sourceReal + path.sep)) throw Error('Destination must be outside source evidence');
   return dest;
 }
-function copyRows(source, target, rows) {
+function copyRows(source, target, rows, {hashCopies = false} = {}) {
   const buffer = Buffer.alloc(256 * 1024);
+  const hashes = Object.create(null);
   for (const row of rows) {
+    const checksum = hashCopies ? createHash('sha256') : null;
     const dest = path.join(target, row.path);
     fs.mkdirSync(path.dirname(dest), {recursive: true, mode: 0o700});
     const output = fs.openSync(dest, 'wx', 0o600);
     try {
       streamEvidence(path.join(source, row.path), row, buffer, bytes => {
+        checksum?.update(bytes);
         let offset = 0;
         while (offset < bytes.length) {
           const count = fs.writeSync(output, bytes, offset, bytes.length - offset);
@@ -730,7 +733,9 @@ function copyRows(source, target, rows) {
     } finally {
       fs.closeSync(output);
     }
+    if (checksum) hashes[row.path] = checksum.digest('hex');
   }
+  return hashes;
 }
 /** Exports terminal failures as well as successful runs; preserves all selected failed receipts. */
 export function exportEvidence(directory, target, {sourceRoot = path.resolve(import.meta.dirname, '..')} = {}) {
@@ -740,8 +745,7 @@ export function exportEvidence(directory, target, {sourceRoot = path.resolve(imp
   const before = fileHashes(source, rows);
   const stage = fs.mkdtempSync(path.join(path.dirname(dest), '.factory-evidence-'));
   try {
-    copyRows(source, stage, rows);
-    const copied = fileHashes(stage, scan(stage));
+    const copied = copyRows(source, stage, rows, {hashCopies: true});
     if (JSON.stringify(copied) !== JSON.stringify(before) || JSON.stringify(fileHashes(source, scan(source, {selected: true}))) !== JSON.stringify(before)) throw Error('Source changed during evidence export');
     const run = json(stage, 'run.json');
     if (!terminal.has(run.status)) throw Error('Source changed during evidence export');

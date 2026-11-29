@@ -119,6 +119,18 @@ test('inventory hashes empty and multi-chunk binary files exactly', t => {
   assert.throws(() => verifyEvidence(bundle), /Evidence hash mismatch: artifacts\/proof.bin/);
 });
 
+test('export independently verifies staged bytes before publication', t => {
+  const {run, bundle} = fixture(t);
+  const write = fs.writeFileSync;
+  t.mock.method(fs, 'writeFileSync', (file, ...args) => {
+    if (typeof file === 'string' && path.basename(file) === 'manifest.json') {
+      write(path.join(path.dirname(file), 'artifacts/failure.json'), '{}');
+    }
+    return write(file, ...args);
+  });
+  assert.throws(() => exportEvidence(run, bundle), /hash mismatch: artifacts\/failure.json/);
+  assert.equal(fs.existsSync(bundle), false);
+});
 test('export refuses live runs, source-contained destinations and replacement', t => {
   const {run, bundle} = fixture(t);
   assert.throws(() => exportEvidence(run, path.join(run, 'nested')), /outside source/);
