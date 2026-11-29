@@ -131,6 +131,54 @@ test('export independently verifies staged bytes before publication', t => {
   assert.throws(() => exportEvidence(run, bundle), /hash mismatch: artifacts\/failure.json/);
   assert.equal(fs.existsSync(bundle), false);
 });
+test('archive publication preserves an empty directory that wins the destination race', t => {
+  const {root, run, bundle} = fixture(t);
+  exportEvidence(run, bundle);
+  const mkdir = fs.mkdirSync;
+  const rename = fs.renameSync;
+  for (const [kind, action] of [
+    ['export', dest => exportEvidence(run, dest)],
+    ['import', dest => importEvidence(bundle, dest)],
+  ]) {
+    const dest = path.join(root, kind + '-collision');
+    let inode;
+    const claim = () => {
+      if (inode === undefined) {
+        mkdir(dest);
+        inode = fs.statSync(dest).ino;
+      }
+    };
+    const race = [t.mock.method(fs, 'mkdirSync', (file, ...args) => {
+      if (file === dest) claim();
+      return mkdir(file, ...args);
+    }), t.mock.method(fs, 'renameSync', (source, target) => {
+      if (target === dest) claim();
+      return rename(source, target);
+    })];
+    try {
+      assert.throws(() => action(dest), /Destination appeared during/);
+      assert.equal(fs.statSync(dest).ino, inode);
+      assert.deepEqual(fs.readdirSync(dest), []);
+    } finally {
+      race.forEach(mock => mock.mock.restore());
+    }
+  }
+});
+test('a failed manifest publication removes the incomplete claimed archive', t => {
+  const {root, run, bundle} = fixture(t);
+  const rename = fs.renameSync;
+  t.mock.method(fs, 'renameSync', (source, target) => {
+    if (target === path.join(bundle, 'manifest.json')) {
+      assert.ok(fs.existsSync(path.join(bundle, 'artifacts/failure.json')));
+      assert.throws(() => verifyEvidence(bundle), /manifest.json/);
+      throw Error('injected publication failure');
+    }
+    return rename(source, target);
+  });
+  assert.throws(() => exportEvidence(run, bundle), /injected publication failure/);
+  assert.equal(fs.existsSync(bundle), false);
+  assert.ok(fs.readdirSync(root).every(name => !name.startsWith('.factory-evidence-')));
+});
 test('export refuses live runs, source-contained destinations and replacement', t => {
   const {run, bundle} = fixture(t);
   assert.throws(() => exportEvidence(run, path.join(run, 'nested')), /outside source/);

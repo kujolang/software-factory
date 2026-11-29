@@ -9,7 +9,7 @@ npm run factory -- evidence import /new/export /new/archive
 npm run factory -- evidence compare /first/export /second/export
 ```
 
-The historical `node factory/export.mjs RUN NEW_EXPORT` entry point also works. The destination must not exist; its parent must already exist. Export refuses an active run. Reconcile an interrupted controller before assigning terminal state; changing a status label is not recovery or release approval.
+The historical `node factory/export.mjs RUN NEW_EXPORT` entry point also works. The destination must be new and its parent must already exist. Export and import claim the destination exclusively and publish the verified manifest last. Wait for the command to succeed before opening the archive. If a process interruption leaves a destination without a manifest, verification will refuse it. Export refuses an active run. Reconcile an interrupted controller before assigning terminal state; changing a status label is not recovery or release approval.
 
 For an independent operator, distribute `factory/evidence.mjs` separately from the bundle through a trusted channel. The verifier uses only Node built-ins and needs no factory installation, credentials, model, Docker daemon, sibling repositories or network:
 

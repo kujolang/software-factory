@@ -737,6 +737,25 @@ function copyRows(source, target, rows, {hashCopies = false} = {}) {
   }
   return hashes;
 }
+function publishArchive(stage, dest, operation) {
+  try {
+    // POSIX rename can replace an empty directory. Claim the name exclusively.
+    fs.mkdirSync(dest, {mode: 0o700});
+  } catch (error) {
+    if (error.code === 'EEXIST') throw Error('Destination appeared during ' + operation);
+    throw error;
+  }
+  try {
+    for (const name of fs.readdirSync(stage)) {
+      if (name !== 'manifest.json') fs.renameSync(path.join(stage, name), path.join(dest, name));
+    }
+    // A concurrent verifier can accept the archive only after its manifest arrives.
+    fs.renameSync(path.join(stage, 'manifest.json'), path.join(dest, 'manifest.json'));
+  } catch (error) {
+    fs.rmSync(dest, {recursive: true, force: true});
+    throw error;
+  }
+}
 /** Exports terminal failures as well as successful runs; preserves all selected failed receipts. */
 export function exportEvidence(directory, target, {sourceRoot = path.resolve(import.meta.dirname, '..')} = {}) {
   const source = plainRoot(directory), dest = destination(target, source), rows = scan(source, {selected: true});
@@ -761,8 +780,7 @@ export function exportEvidence(directory, target, {sourceRoot = path.resolve(imp
     };
     fs.writeFileSync(path.join(stage, 'manifest.json'), JSON.stringify(manifest, null, 2) + '\n', {flag: 'wx', mode: 0o600});
     const result = verifyEvidence(stage);
-    if (fs.lstatSync(dest, {throwIfNoEntry: false})) throw Error('Destination appeared during export');
-    fs.renameSync(stage, dest);
+    publishArchive(stage, dest, 'export');
     return {...result, destination: dest};
   } finally { fs.rmSync(stage, {recursive: true, force: true}); }
 }
@@ -774,8 +792,7 @@ export function importEvidence(directory, target, options = {}) {
     copyRows(source, stage, scan(source));
     const copied = verifyEvidence(stage, options);
     if (copied.manifestSha256 !== checked.manifestSha256 || verifyEvidence(source, options).manifestSha256 !== checked.manifestSha256) throw Error('Source changed during import');
-    if (fs.lstatSync(dest, {throwIfNoEntry: false})) throw Error('Destination appeared during import');
-    fs.renameSync(stage, dest);
+    publishArchive(stage, dest, 'import');
     return {...copied, destination: dest, missionResumed: false};
   } finally { fs.rmSync(stage, {recursive: true, force: true}); }
 }
