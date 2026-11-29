@@ -90,32 +90,54 @@ function evidenceSubdirectory(directory, name) {
   return {...directory, prefix: directory.prefix + name.replace(/\/$/, '') + '/'};
 }
 function json(dir, name) { return JSON.parse(evidenceBytes(dir, name).toString('utf8')); }
+function streamEvidence(file, entry, buffer, update) {
+  const expectedSize = entry.bytes;
+  withPlainFile(file, expectedSize, (fd, size) => {
+    if (size !== expectedSize) throw Error('Evidence size changed: ' + entry.path);
+    let remaining = size;
+    while (remaining > 0) {
+      const length = Math.min(remaining, buffer.length);
+      let offset = 0;
+      while (offset < length) {
+        const count = fs.readSync(fd, buffer, offset, length - offset, null);
+        if (!count) throw Error('Evidence changed while reading');
+        offset += count;
+      }
+      update(buffer.subarray(0, length));
+      remaining -= length;
+    }
+    if (fs.readSync(fd, buffer, 0, 1, null)) throw Error('Evidence changed while reading');
+  });
+}
 function fileHashes(dir, rows) {
   const buffer = Buffer.alloc(256 * 1024);
   return Object.fromEntries(rows.map(row => {
-    const checksum = withPlainFile(path.join(dir, row.path), row.bytes, (fd, size) => {
-      if (size !== row.bytes) throw Error('Evidence size changed: ' + row.path);
-      const hash = createHash('sha256');
-      let remaining = size;
-      while (remaining > 0) {
-        const count = fs.readSync(fd, buffer, 0, Math.min(remaining, buffer.length), null);
-        if (!count) throw Error('Evidence changed while reading');
-        hash.update(buffer.subarray(0, count));
-        remaining -= count;
-      }
-      if (fs.readSync(fd, buffer, 0, 1, null)) throw Error('Evidence changed while reading');
-      return hash.digest('hex');
-    });
-    return [row.path, checksum];
+    const checksum = createHash('sha256');
+    streamEvidence(path.join(dir, row.path), row, buffer, bytes => checksum.update(bytes));
+    return [row.path, checksum.digest('hex')];
   }));
 }
 function candidateDigest(dir, rows, prefix) {
   const hash = createHash('sha256');
-  const selected = rows.filter(row => row.path.startsWith(prefix + '/'));
-  for (let i = 0; i < selected.length; i++) {
-    if (i) hash.update('\n');
-    hash.update(selected[i].path.slice(prefix.length + 1) + '\0');
-    hash.update(evidenceBytes(dir, selected[i].path).toString('base64'));
+  // Complete chunks must end on a base64 group boundary.
+  const buffer = Buffer.alloc(192 * 1024);
+  const scope = prefix + '/';
+  const manifestBound = typeof dir !== 'string';
+  let separator = '';
+  for (const row of rows) {
+    if (!row.path.startsWith(scope)) continue;
+    const key = manifestBound ? dir.prefix + row.path : row.path;
+    if (manifestBound && !Object.hasOwn(dir.hashes, key)) throw Error('Unlisted evidence read: ' + key);
+    const checksum = manifestBound ? createHash('sha256') : null;
+    hash.update(separator + row.path.slice(scope.length) + '\0');
+    streamEvidence(path.join(manifestBound ? dir.root : dir, key), row, buffer, bytes => {
+      checksum?.update(bytes);
+      hash.update(bytes.toString('base64'));
+    });
+    if (manifestBound && checksum.digest('hex') !== dir.hashes[key]) {
+      throw Error('Evidence changed during verification: ' + key);
+    }
+    separator = '\n';
   }
   return hash.digest('hex');
 }

@@ -368,3 +368,30 @@ test('exporter identity does not inherit an unrelated ancestor repository', t =>
  const {run,bundle}=fixture(t);const parent=new URL('../.runtime/',import.meta.url);fs.mkdirSync(parent,{recursive:true});const nested=fs.mkdtempSync(path.join(fs.realpathSync(parent),'exporter-identity-'));t.after(()=>fs.rmSync(nested,{recursive:true,force:true}));
  exportEvidence(run,bundle,{sourceRoot:nested});const manifest=JSON.parse(fs.readFileSync(path.join(bundle,'manifest.json')));assert.equal(manifest.exporterSource.commit,null);assert.equal(manifest.exporterSource.tree,null);
 });
+
+test('large candidate bindings preserve legacy base64 identity and detect a resealed change', t => {
+  const {run, bundle} = fixture(t);
+  const bytes = Buffer.alloc(2 * 192 * 1024 + 2, 0xda);
+  const sourceHash = createHash('sha256').update('binary.bin\0' + bytes.toString('base64')).digest('hex');
+  for (const name of ['application', 'build']) {
+    fs.mkdirSync(path.join(run, name));
+    fs.writeFileSync(path.join(run, name, 'binary.bin'), bytes);
+  }
+  const store = (name, value) => fs.writeFileSync(path.join(run, name), JSON.stringify(value));
+  store('run.json', {id:'fixture-failed',status:'completed'});
+  store('artifacts/release.json', {status:'approved-local-candidate',hash:sourceHash,
+    buildHash:sourceHash,reviewHash:sourceHash,deploymentAuthorized:false});
+  store('artifacts/verification.json', {ok:true,hash:sourceHash,review:'binding.json'});
+  store('artifacts/binding.json', {verdict:'pass',hash:sourceHash});
+  const receipt = exportEvidence(run, bundle);
+  assert.equal(verifyRunReleaseRecords(run).ok, true);
+  assert.equal(verifyEvidence(bundle).bundleId, receipt.bundleId);
+  const file = path.join(bundle, 'application/binary.bin');
+  bytes[bytes.length - 1] ^= 1;
+  fs.writeFileSync(file, bytes);
+  mutateManifest(bundle, manifest => {
+    manifest.schema = 'kujo.factory.export/v1';
+    manifest.hashes['application/binary.bin'] = createHash('sha256').update(bytes).digest('hex');
+  });
+  assert.throws(() => verifyEvidence(bundle), /Recorded release source binding mismatch/);
+});
