@@ -100,7 +100,7 @@ test('inventory and file bounds reject sparse oversized input without allocating
 });
 
 test('inventory hashes empty and multi-chunk binary files exactly', t => {
-  const {run, bundle} = fixture(t);
+  const {root, run, bundle} = fixture(t);
   const relative = 'artifacts/proof.bin';
   const bytes = Buffer.alloc(2 * 256 * 1024 + 7, 0xef);
   fs.writeFileSync(path.join(run, relative), bytes);
@@ -110,6 +110,10 @@ test('inventory hashes empty and multi-chunk binary files exactly', t => {
   assert.equal(manifest.hashes[relative], createHash('sha256').update(bytes).digest('hex'));
   assert.equal(manifest.hashes['artifacts/empty'], createHash('sha256').digest('hex'));
   assert.equal(verifyEvidence(bundle).bundleId, result.bundleId);
+  const archive = path.join(root, 'archive');
+  assert.equal(importEvidence(bundle, archive).bundleId, result.bundleId);
+  assert.deepEqual(fs.readFileSync(path.join(archive, relative)), bytes);
+  assert.equal(fs.statSync(path.join(archive, 'artifacts/empty')).size, 0);
   bytes[bytes.length - 1] ^= 1;
   fs.writeFileSync(path.join(bundle, relative), bytes);
   assert.throws(() => verifyEvidence(bundle), /Evidence hash mismatch: artifacts\/proof.bin/);

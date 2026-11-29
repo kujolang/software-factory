@@ -713,12 +713,23 @@ function destination(dir, source) {
   return dest;
 }
 function copyRows(source, target, rows) {
+  const buffer = Buffer.alloc(256 * 1024);
   for (const row of rows) {
     const dest = path.join(target, row.path);
     fs.mkdirSync(path.dirname(dest), {recursive: true, mode: 0o700});
-    const bytes = readPlain(path.join(source, row.path), row.bytes);
-    if (bytes.length !== row.bytes) throw Error('Evidence size changed: ' + row.path);
-    fs.writeFileSync(dest, bytes, {flag: 'wx', mode: 0o600});
+    const output = fs.openSync(dest, 'wx', 0o600);
+    try {
+      streamEvidence(path.join(source, row.path), row, buffer, bytes => {
+        let offset = 0;
+        while (offset < bytes.length) {
+          const count = fs.writeSync(output, bytes, offset, bytes.length - offset);
+          if (count === 0) throw Error('Evidence copy did not complete: ' + row.path);
+          offset += count;
+        }
+      });
+    } finally {
+      fs.closeSync(output);
+    }
   }
 }
 /** Exports terminal failures as well as successful runs; preserves all selected failed receipts. */
