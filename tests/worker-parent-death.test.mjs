@@ -18,7 +18,7 @@ for(const signal of ['SIGTERM','SIGKILL'])test(`detached worker stops and reaps 
  fs.writeFileSync(worker,`import ${JSON.stringify(new URL('../factory/worker-parent-watch.mjs',import.meta.url).href)};
 import {executeProposal} from ${JSON.stringify(new URL('../factory/providers.mjs',import.meta.url).href)};
 import fs from 'node:fs';
-process.once('exit',code=>{let providerAlive=false;try{process.kill(JSON.parse(fs.readFileSync(${JSON.stringify(ready)},'utf8')).provider,0);providerAlive=true}catch{}fs.writeFileSync(${JSON.stringify(observed)},JSON.stringify({code,providerAlive}));});
+process.once('exit',code=>{let providerAlive=false;try{process.kill(JSON.parse(fs.readFileSync(${JSON.stringify(ready)},'utf8')).provider,0);providerAlive=true}catch{}fs.writeFileSync(${JSON.stringify(observed+".tmp")},JSON.stringify({code,providerAlive}));fs.renameSync(${JSON.stringify(observed+".tmp")},${JSON.stringify(observed)});});
 await executeProposal({provider:'codex',codexBinary:${JSON.stringify(provider)},providerHome:${JSON.stringify(dir)},prompt:'Trusted process fixture, not a real model',schema:{type:'object',properties:{answer:{type:'string'}},required:['answer'],additionalProperties:false},timeoutMs:30000});
 fs.writeFileSync(${JSON.stringify(continued)},'unexpected continuation');`);
  const parent=spawn(process.execPath,['-e',`require('node:child_process').spawn(process.execPath,[${JSON.stringify(worker)}],{detached:true,stdio:'ignore'});`],{stdio:'ignore'});
