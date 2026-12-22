@@ -41,7 +41,7 @@ try{
   }
   console.log(`${name}: ${source.commit}`);
  }
- const version=run(kujoBinary(),['--version']);if(version!=='kujo 1.9.0')throw Error('Expected kujo 1.9.0; got '+version);
+ const version=run(kujoBinary(),['--version']);if(version!=='kujo 1.11.0')throw Error('Expected kujo 1.11.0; got '+version);
  console.log(version);
  if(process.argv.includes('--build-image')){
   const result=spawnSync(process.execPath,['factory/build-workcell-image.mjs'],{cwd:root,stdio:'inherit'});if(result.status!==0)throw Error('Image build failed');

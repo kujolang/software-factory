@@ -34,7 +34,7 @@
     "test:packs": "node scripts/test-packs.mjs"
   },
   "dependencies": {
-    "@kujolang/kujo-runtime": "1.9.0",
+    "@kujolang/kujo-runtime": "1.11.0",
     "@openai/codex": "0.144.4",
     "ajv": "8.20.0",
     "ajv-formats": "3.0.1"
