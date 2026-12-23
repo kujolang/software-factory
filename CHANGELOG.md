@@ -1,7 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 - 2026-12-23
 
+- Verify compatibility with the official Kujo 1.11.0 release.
+- Validate complete proposals before atomic replacement and bound source snapshots and controller journals. Verification covers local fixtures. Live model, deployment and engine qualification remain separate.
 - Validate complete proposal bundles before writing and replace each accepted file atomically.
 - Preserve release source hashes while reading files in bounded chunks. Bound controller journals and provider source snapshots.
 - Sign verified manifest bytes and bind interpretation of retained evidence to its verified hashes.
